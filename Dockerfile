@@ -1,33 +1,31 @@
-# Multi-stage Dockerfile optimized for Synology NAS
-# Stage 1: Build frontend bundle with Vite
+# Étape 1 : Construction du frontend (Vite)
 FROM node:20-slim AS builder
 WORKDIR /app
+ENV NODE_OPTIONS="--max-old-space-size=512"
 COPY package*.json ./
-# Skip native C++ build scripts during frontend build to save memory and time
-RUN npm install --ignore-scripts
-COPY index.html vite.config.ts tsconfig.json ./
-COPY public ./public
-COPY src ./src
+RUN npm install --no-audit --no-fund --maxsockets=3 --fetch-retries=5
+COPY . .
 RUN npm run build
 
-# Stage 2: Production runtime
+# Étape 2 : Image d'exécution de production
 FROM node:20-slim
 
-# Native build tools needed for better-sqlite3 compilation
+# Outils natifs nécessaires pour la compilation de better-sqlite3
 RUN apt-get update && apt-get install -y python3 make g++ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+ENV NODE_OPTIONS="--max-old-space-size=512"
 
-# Install production dependencies
+# Installation exclusive des dépendances de production
 COPY package*.json ./
-RUN npm install --omit=dev
+RUN npm install --omit=dev --no-audit --no-fund --maxsockets=3 --fetch-retries=5
 
-# Copy server code and built frontend bundle from builder stage
+# Copie du serveur et du bundle frontend généré à l'étape 1
 COPY server.ts ./
 COPY tsconfig.json ./
 COPY --from=builder /app/dist ./dist
 
-# Ensure storage directories exist
+# Création des dossiers de données et de plannings
 RUN mkdir -p /app/data /app/plannings
 
 ENV NODE_ENV=production

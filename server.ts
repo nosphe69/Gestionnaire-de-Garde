@@ -1,18 +1,67 @@
 import express from "express";
-import { createServer as createViteServer } from "vite";
 import Database from "better-sqlite3";
 import path from "path";
 import bcrypt from "bcryptjs";
 import fs from "fs";
 import { fileURLToPath } from "url";
-import nodemailer from "nodemailer";
 import cron from "node-cron";
-import { format, subMonths, startOfMonth, endOfMonth, parseISO } from "date-fns";
-import { fr } from "date-fns/locale";
-import * as XLSX from "xlsx";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Fast native date helpers (avoids importing hundreds of date-fns/locale files on cold start)
+function parseIsoLocal(dateStr: string): Date {
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) {
+    return new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+  }
+  return new Date(dateStr);
+}
+
+function subDaysDate(d: Date, days: number): Date {
+  const res = new Date(d.getTime());
+  res.setDate(res.getDate() - days);
+  return res;
+}
+
+function subMonthsDate(d: Date, months: number): Date {
+  const res = new Date(d.getTime());
+  res.setMonth(res.getMonth() - months);
+  return res;
+}
+
+function formatYyyyMm(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function formatYyyyMmDd(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function formatDdMm(d: Date): string {
+  return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function formatDdMmYyyy(d: Date): string {
+  return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
+}
+
+function formatMonthYearFr(d: Date): string {
+  return new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric" }).format(d);
+}
+
+function formatFullDateFr(d: Date): string {
+  return new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(d);
+}
+
+let cachedXlsx: any = null;
+async function getXlsx() {
+  if (!cachedXlsx) {
+    const mod = await import("xlsx");
+    cachedXlsx = (mod as any).default || mod;
+  }
+  return cachedXlsx;
+}
 
 process.on('unhandledRejection', (reason, promise) => {
   console.error('>>> UNHANDLED REJECTION AT:', promise, 'REASON:', reason);
@@ -25,10 +74,33 @@ process.on('uncaughtException', (err) => {
 console.log(">>> SERVER STARTING...");
 
 let db: Database.Database;
+let activeDbPath = process.env.DB_PATH || path.join(__dirname, "guards.db");
 try {
-  const dbPath = process.env.DB_PATH || path.join(__dirname, "guards.db");
-  db = new Database(dbPath);
-  console.log(">>> DATABASE CONNECTED AT:", dbPath);
+  // Ensure DB path is writable; if running in a non-root/read-only container without DB_PATH, copy/fallback to /tmp
+  if (!process.env.DB_PATH) {
+    let canWrite = false;
+    try {
+      if (fs.existsSync(activeDbPath)) {
+        fs.accessSync(activeDbPath, fs.constants.R_OK | fs.constants.W_OK);
+        canWrite = true;
+      } else {
+        fs.accessSync(path.dirname(activeDbPath), fs.constants.W_OK);
+        canWrite = true;
+      }
+    } catch {
+      canWrite = false;
+    }
+
+    if (!canWrite) {
+      const tmpDbPath = "/tmp/guards.db";
+      if (!fs.existsSync(tmpDbPath) && fs.existsSync(activeDbPath)) {
+        fs.copyFileSync(activeDbPath, tmpDbPath);
+      }
+      activeDbPath = tmpDbPath;
+    }
+  }
+  db = new Database(activeDbPath);
+  console.log(">>> DATABASE CONNECTED AT:", activeDbPath);
 } catch (err) {
   console.error(">>> DATABASE CONNECTION FAILED:", err);
   process.exit(1);
@@ -71,6 +143,16 @@ try {
     date TEXT PRIMARY KEY,
     note TEXT,
     updated_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS shift_reminders_sent (
+    date TEXT PRIMARY KEY,
+    person_name TEXT,
+    user_id INTEGER,
+    email TEXT,
+    status TEXT,
+    error_message TEXT,
+    sent_at TEXT
   );
   `);
   console.log(">>> DATABASE TABLES INITIALIZED");
@@ -167,25 +249,35 @@ try {
   // Column already exists
 }
 
-const admin = db.prepare("SELECT * FROM users WHERE username = ?").get("jrb");
-if (!admin) {
-  const adminPassword = bcrypt.hashSync("ytqrs22w", 10);
-  db.prepare("INSERT INTO users (username, password, code, name) VALUES (?, ?, ?, ?)").run(
-    "jrb",
-    adminPassword,
-    "ADMIN",
-    "Jean-rémy"
-  );
+try {
+  const admin = db.prepare("SELECT * FROM users WHERE username = ?").get("jrb");
+  if (!admin) {
+    const adminPassword = bcrypt.hashSync("ytqrs22w", 10);
+    db.prepare("INSERT INTO users (username, password, code, name) VALUES (?, ?, ?, ?)").run(
+      "jrb",
+      adminPassword,
+      "ADMIN",
+      "Jean-rémy"
+    );
+  }
+
+  const userCount = db.prepare("SELECT COUNT(*) as count FROM users").get() as { count: number };
+  console.log(`>>> DATABASE READY. Total users: ${userCount.count}`);
+} catch (err) {
+  console.error(">>> ADMIN SEED / USER COUNT WARNING:", err);
 }
 
-const userCount = db.prepare("SELECT COUNT(*) as count FROM users").get() as { count: number };
-console.log(`>>> DATABASE READY. Total users: ${userCount.count}`);
-
 const logFile = path.join(process.cwd(), "server.log");
+let canWriteLogFile = true;
 function log(msg: string) {
   const line = `${new Date().toISOString()} ${msg}\n`;
   console.log(msg);
-  fs.appendFileSync(logFile, line);
+  if (!canWriteLogFile) return;
+  try {
+    fs.appendFileSync(logFile, line);
+  } catch {
+    canWriteLogFile = false;
+  }
 }
 
 async function startServer() {
@@ -199,19 +291,28 @@ async function startServer() {
     next();
   });
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   const root = process.cwd();
-  log(`>>> ROOT DIR: ${root}`);
-  log(`>>> FILES IN ROOT: ${fs.readdirSync(root).join(', ')}`);
+  let APP_VERSION = "1.2.0";
+  try {
+    const pkgRaw = fs.readFileSync(path.join(__dirname, "package.json"), "utf-8");
+    APP_VERSION = JSON.parse(pkgRaw).version || APP_VERSION;
+  } catch {}
 
-  // Health check
-  app.get("/api/health", (req, res) => res.json({ status: "ok" }));
+  log(`>>> ROOT DIR: ${root}`);
+  log(`>>> APP VERSION: v${APP_VERSION}`);
+  try {
+    log(`>>> FILES IN ROOT: ${fs.readdirSync(root).join(', ')}`);
+  } catch {}
+
+  // Health & version check
+  app.get("/api/health", (req, res) => res.json({ status: "ok", version: APP_VERSION }));
+  app.get("/api/version", (req, res) => res.json({ version: APP_VERSION }));
 
   // Download Database
   app.get("/api/admin/download-db", (req, res) => {
-    const dbPath = process.env.DB_PATH || path.join(__dirname, "guards.db");
-    if (fs.existsSync(dbPath)) {
-      res.download(dbPath, "guards.db");
+    if (fs.existsSync(activeDbPath)) {
+      res.download(activeDbPath, "guards.db");
     } else {
       res.status(404).send("Database file not found");
     }
@@ -268,8 +369,7 @@ async function startServer() {
   // Backup and Restore
   app.post("/api/admin/backup", async (req, res) => {
     try {
-      const dbPath = process.env.DB_PATH || path.join(__dirname, "guards.db");
-      const backupPath = dbPath + ".bak";
+      const backupPath = activeDbPath + ".bak";
       await db.backup(backupPath);
       console.log(">>> BACKUP CREATED AT:", backupPath);
       res.json({ success: true, message: "Sauvegarde effectuée avec succès" });
@@ -281,24 +381,22 @@ async function startServer() {
 
   app.post("/api/admin/restore", async (req, res) => {
     try {
-      const dbPath = process.env.DB_PATH || path.join(__dirname, "guards.db");
-      const backupPath = dbPath + ".bak";
+      const backupPath = activeDbPath + ".bak";
       if (!fs.existsSync(backupPath)) {
         return res.status(404).json({ success: false, message: "Aucune sauvegarde trouvée" });
       }
       
       console.log(">>> RESTORING DATABASE FROM:", backupPath);
       db.close();
-      fs.copyFileSync(backupPath, dbPath);
-      db = new Database(dbPath);
+      fs.copyFileSync(backupPath, activeDbPath);
+      db = new Database(activeDbPath);
       console.log(">>> DATABASE RESTORED AND REOPENED");
       
       res.json({ success: true, message: "Restauration effectuée avec succès" });
     } catch (e) {
       console.error(">>> Restore failed:", e);
       try { 
-        const dbPath = process.env.DB_PATH || path.join(__dirname, "guards.db");
-        db = new Database(dbPath); 
+        db = new Database(activeDbPath); 
       } catch(reopenErr) {
         console.error(">>> FAILED TO REOPEN DATABASE AFTER RESTORE ERROR:", reopenErr);
       }
@@ -329,32 +427,9 @@ async function startServer() {
         throw new Error("Configuration email manquante (HOST, USER, PASS)");
       }
 
-      const transporterConfig: any = {
-        host: emailConfig.host,
-        port: parseInt(emailConfig.port),
-        secure: emailConfig.port === "465",
-        auth: {
-          user: emailConfig.user,
-          pass: emailConfig.pass,
-        },
-        connectionTimeout: 10000, // 10 seconds
-        greetingTimeout: 10000,
-        socketTimeout: 10000,
-        tls: {
-          rejectUnauthorized: false
-        }
-      };
+      console.log(`>>> Attempting test email with host: ${emailConfig.host}, port: ${emailConfig.port}, secure: ${emailConfig.port === "465"}, user: ${emailConfig.user}`);
 
-      console.log(`>>> Attempting test email with host: ${emailConfig.host}, port: ${emailConfig.port}, secure: ${transporterConfig.secure}, user: ${emailConfig.user}`);
-
-      if (emailConfig.host?.includes("gmail.com")) {
-        transporterConfig.service = "gmail";
-        delete transporterConfig.host;
-        delete transporterConfig.port;
-        delete transporterConfig.secure;
-      }
-
-      const transporter = nodemailer.createTransport(transporterConfig);
+      const transporter = await createMailTransporter(emailConfig);
 
       await transporter.sendMail({
         from: emailConfig.from,
@@ -418,9 +493,55 @@ async function startServer() {
     };
   }
 
+  function getMonthlyReportConfig() {
+    const settings = db.prepare("SELECT * FROM settings WHERE key LIKE 'monthly_report_%'").all() as Array<{ key: string; value: string }>;
+    const map: Record<string, string> = {};
+    settings.forEach(s => {
+      map[s.key] = s.value;
+    });
+    return {
+      enabled: map.monthly_report_enabled !== "false", // Enabled by default
+      dayOfMonth: Math.min(28, Math.max(1, parseInt(map.monthly_report_day || "12", 10) || 12)),
+      hour: Math.min(23, Math.max(0, parseInt(map.monthly_report_hour ?? "0", 10) || 0)),
+      minute: Math.min(59, Math.max(0, parseInt(map.monthly_report_minute ?? "1", 10) || 0)),
+      includeUsers: map.monthly_report_include_users !== "false", // Enabled by default
+      lastSentMonth: map.monthly_report_last_sent_month || null,
+      lastSentAt: map.monthly_report_last_sent_at || null,
+      lastStatus: map.monthly_report_last_status || null,
+      lastError: map.monthly_report_last_error || null,
+    };
+  }
+
+  app.get("/api/admin/monthly-report-settings", (req, res) => {
+    try {
+      res.json(getMonthlyReportConfig());
+    } catch (e) {
+      res.status(500).json({ error: (e as Error).message });
+    }
+  });
+
+  app.post("/api/admin/monthly-report-settings", (req, res) => {
+    const { enabled, dayOfMonth, hour, minute, includeUsers } = req.body;
+    try {
+      const stmt = db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
+      stmt.run("monthly_report_enabled", enabled === false ? "false" : "true");
+      const safeDay = Math.min(28, Math.max(1, parseInt(String(dayOfMonth ?? 12), 10) || 12));
+      const safeHour = Math.min(23, Math.max(0, parseInt(String(hour ?? 0), 10) || 0));
+      const safeMinute = Math.min(59, Math.max(0, parseInt(String(minute ?? 1), 10) || 0));
+      stmt.run("monthly_report_day", String(safeDay));
+      stmt.run("monthly_report_hour", String(safeHour));
+      stmt.run("monthly_report_minute", String(safeMinute));
+      stmt.run("monthly_report_include_users", includeUsers === false ? "false" : "true");
+      res.json({ success: true, config: getMonthlyReportConfig() });
+    } catch (e) {
+      res.status(500).json({ success: false, message: (e as Error).message });
+    }
+  });
+
   async function sendMonthlyReport(monthStr?: string, targetEmail?: string) {
-    const targetMonth = monthStr || format(subMonths(new Date(), 1), "yyyy-MM");
-    const monthName = format(parseISO(targetMonth + "-01"), "MMMM yyyy", { locale: fr });
+    const targetMonth = monthStr || formatYyyyMm(subMonthsDate(new Date(), 1));
+    const monthName = formatMonthYearFr(parseIsoLocal(targetMonth + "-01"));
+    const monthlyConfig = getMonthlyReportConfig();
 
     console.log(`>>> Generating monthly report for ${monthName}${targetEmail ? ` (Target: ${targetEmail})` : ''}...`);
 
@@ -443,7 +564,7 @@ async function startServer() {
       userSummary[key].count += 1;
       if (s.bonus_amount > 0) {
         userSummary[key].prized += 1;
-        userSummary[key].prizedDates.push(`${format(parseISO(s.date), 'dd/MM')} (${s.emergencies}u)`);
+        userSummary[key].prizedDates.push(`${formatDdMm(parseIsoLocal(s.date))} (${s.emergencies}u)`);
       }
       userSummary[key].bonus += s.bonus_amount;
     });
@@ -505,41 +626,16 @@ async function startServer() {
       throw new Error("Configuration email manquante (HOST, USER, PASS)");
     }
 
-    const transporterConfig: any = {
-      host: emailConfig.host,
-      port: parseInt(emailConfig.port),
-      secure: emailConfig.port === "465",
-      auth: {
-        user: emailConfig.user,
-        pass: emailConfig.pass,
-      },
-      connectionTimeout: 10000, // 10 seconds
-      greetingTimeout: 10000,
-      socketTimeout: 10000,
-      tls: {
-        rejectUnauthorized: false
-      }
-    };
+    console.log(`>>> Attempting monthly report email with host: ${emailConfig.host}, port: ${emailConfig.port}, secure: ${emailConfig.port === "465"}, user: ${emailConfig.user}`);
 
-    console.log(`>>> Attempting monthly report email with host: ${emailConfig.host}, port: ${emailConfig.port}, secure: ${transporterConfig.secure}, user: ${emailConfig.user}`);
-
-    // Use Gmail service if host matches for better reliability
-    if (emailConfig.host?.includes("gmail.com")) {
-      transporterConfig.service = "gmail";
-      // Gmail service handles host/port/secure automatically
-      delete transporterConfig.host;
-      delete transporterConfig.port;
-      delete transporterConfig.secure;
-    }
-
-    const transporter = nodemailer.createTransport(transporterConfig);
+    const transporter = await createMailTransporter(emailConfig);
 
     let recipients: string[] = [];
     if (targetEmail) {
       recipients = [targetEmail];
     } else {
       const allRecipients = [
-        ...users.filter(u => u.email).map(u => u.email),
+        ...(monthlyConfig.includeUsers ? users.filter(u => u.email).map(u => u.email) : []),
         ...additionalEmails.map(ae => ae.email)
       ];
       // Deduplicate
@@ -548,7 +644,7 @@ async function startServer() {
 
     if (recipients.length === 0) {
       console.log(">>> No recipients with email found. Skipping emails.");
-      return;
+      return { skipped: true, reason: "Aucun destinataire avec adresse email configurée." };
     }
 
     console.log(`>>> Sending report to ${recipients.length} recipients...`);
@@ -561,16 +657,393 @@ async function startServer() {
         html: html,
       });
       console.log(">>> Monthly report sent successfully!");
+      return { skipped: false, recipientsCount: recipients.length };
     } catch (error) {
       console.error(">>> Failed to send monthly report:", error);
       throw error;
     }
   }
 
-  // Schedule cron job: 12th of every month at 00:01
-  cron.schedule("1 0 12 * *", () => {
-    sendMonthlyReport();
+  // Configurable monthly accounting cron job (default: 12th of every month at 00:01)
+  let isMonthlyReportCronRunning = false;
+  cron.schedule("* * * * *", async () => {
+    if (isMonthlyReportCronRunning) return;
+    isMonthlyReportCronRunning = true;
+    try {
+      const cfg = getMonthlyReportConfig();
+      if (!cfg.enabled) return;
+
+      const now = new Date();
+      if (
+        now.getDate() === cfg.dayOfMonth &&
+        now.getHours() === cfg.hour &&
+        now.getMinutes() === cfg.minute
+      ) {
+        const prevMonth = formatYyyyMm(subMonthsDate(now, 1));
+        if (cfg.lastSentMonth === prevMonth && cfg.lastStatus === "sent") {
+          return;
+        }
+        const stmt = db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
+        try {
+          const result = await sendMonthlyReport(prevMonth);
+          stmt.run("monthly_report_last_sent_month", prevMonth);
+          stmt.run("monthly_report_last_sent_at", new Date().toISOString());
+          if (result && result.skipped) {
+            stmt.run("monthly_report_last_status", "skipped");
+            stmt.run("monthly_report_last_error", result.reason || "");
+          } else {
+            stmt.run("monthly_report_last_status", "sent");
+            stmt.run("monthly_report_last_error", "");
+          }
+        } catch (err) {
+          stmt.run("monthly_report_last_sent_month", prevMonth);
+          stmt.run("monthly_report_last_sent_at", new Date().toISOString());
+          stmt.run("monthly_report_last_status", "error");
+          stmt.run("monthly_report_last_error", (err as Error).message);
+        }
+      }
+    } finally {
+      isMonthlyReportCronRunning = false;
+    }
   });
+
+  // --- Automatic Missing Shift Reminder (J+2) ---
+  function getReminderConfig() {
+    const settings = db.prepare("SELECT * FROM settings WHERE key LIKE 'reminder_%'").all() as Array<{ key: string; value: string }>;
+    const map: Record<string, string> = {};
+    settings.forEach(s => {
+      map[s.key] = s.value;
+    });
+    return {
+      enabled: map.reminder_enabled !== "false", // Enabled by default
+      delayDays: Math.max(1, parseInt(map.reminder_delay_days || "2", 10) || 2),
+      hour: Math.min(23, Math.max(0, parseInt(map.reminder_hour || "9", 10))),
+      ccAdmin: map.reminder_cc_admin === "true",
+    };
+  }
+
+  function normalizeMatchText(str: string): string {
+    return String(str || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[-_.,'/]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function extractPlanningNameCandidates(note: string): string[] {
+    const candidates: string[] = [];
+    const raw = String(note || "").trim();
+    if (!raw) return candidates;
+
+    const fullNorm = normalizeMatchText(raw.replace(/[()]/g, " "));
+    if (fullNorm) candidates.push(fullNorm);
+
+    const withoutParens = normalizeMatchText(raw.replace(/\([^)]*\)/g, " "));
+    if (withoutParens && !candidates.includes(withoutParens)) {
+      candidates.push(withoutParens);
+    }
+
+    const parenMatches = raw.match(/\(([^)]+)\)/g);
+    if (parenMatches) {
+      for (const m of parenMatches) {
+        const inner = normalizeMatchText(m.slice(1, -1));
+        if (inner && !candidates.includes(inner)) {
+          candidates.push(inner);
+        }
+      }
+    }
+
+    for (const c of [...candidates]) {
+      const compact = c.replace(/\s+/g, "");
+      if (compact && !candidates.includes(compact)) {
+        candidates.push(compact);
+      }
+    }
+
+    return candidates;
+  }
+
+  function findUserForScheduledPerson(personNote: string, users: any[]): any | null {
+    const candidates = extractPlanningNameCandidates(personNote);
+    if (candidates.length === 0) return null;
+
+    // 1. Exact normalized match on name, username or code
+    for (const cand of candidates) {
+      const exact = users.find(u => {
+        const nameNorm = normalizeMatchText(u.name || "");
+        const nameCompact = nameNorm.replace(/\s+/g, "");
+        const userNorm = normalizeMatchText(u.username || "");
+        const codeNorm = normalizeMatchText(u.code || "");
+        return nameNorm === cand || nameCompact === cand || userNorm === cand || codeNorm === cand;
+      });
+      if (exact) return exact;
+    }
+
+    // 2. Whole-token / first-name match
+    for (const cand of candidates) {
+      if (cand.length < 2) continue;
+      const tokenMatches = users.filter(u => {
+        const nameNorm = normalizeMatchText(u.name || "");
+        const tokens = nameNorm.split(" ").filter(Boolean);
+        return tokens.includes(cand) || (tokens.length > 0 && tokens[0] === cand);
+      });
+      if (tokenMatches.length === 1) return tokenMatches[0];
+      if (tokenMatches.length > 1) {
+        const withEmail = tokenMatches.find(u => u.email && u.email.trim());
+        return withEmail || tokenMatches[0];
+      }
+    }
+
+    // 3. Prefix match for names >= 4 chars
+    for (const cand of candidates) {
+      if (cand.length < 4) continue;
+      const prefixMatches = users.filter(u => {
+        const nameNorm = normalizeMatchText(u.name || "");
+        return nameNorm.length >= 3 && (nameNorm.startsWith(cand) || cand.startsWith(nameNorm));
+      });
+      if (prefixMatches.length === 1) return prefixMatches[0];
+    }
+
+    return null;
+  }
+
+  async function createMailTransporter(emailConfig: ReturnType<typeof getEmailConfig>) {
+    const nodemailerMod = await import("nodemailer");
+    const nodemailer = (nodemailerMod as any).default || nodemailerMod;
+    const transporterConfig: any = {
+      host: emailConfig.host,
+      port: parseInt(emailConfig.port),
+      secure: emailConfig.port === "465",
+      auth: {
+        user: emailConfig.user,
+        pass: emailConfig.pass,
+      },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 10000,
+      tls: {
+        rejectUnauthorized: false
+      }
+    };
+
+    if (emailConfig.host?.includes("gmail.com")) {
+      transporterConfig.service = "gmail";
+      delete transporterConfig.host;
+      delete transporterConfig.port;
+      delete transporterConfig.secure;
+    }
+
+    return nodemailer.createTransport(transporterConfig);
+  }
+
+  function evaluateReminderCandidate(targetDate: string) {
+    const duty = db.prepare("SELECT * FROM scheduled_duties WHERE date = ?").get(targetDate) as { date: string; note: string } | undefined;
+    const existingShift = db.prepare("SELECT * FROM shifts WHERE date = ? AND emergencies IS NOT NULL").get(targetDate) as any;
+    const logRow = db.prepare("SELECT * FROM shift_reminders_sent WHERE date = ?").get(targetDate) as any;
+    const users = db.prepare("SELECT id, username, code, name, email FROM users").all() as any[];
+
+    const personName = duty?.note?.trim() || null;
+    const matchedUser = personName ? findUserForScheduledPerson(personName, users) : null;
+
+    return {
+      date: targetDate,
+      hasScheduledDuty: Boolean(personName),
+      personName,
+      shiftEntered: Boolean(existingShift),
+      shiftEnteredBy: existingShift?.user_name || null,
+      shiftEmergencies: existingShift?.emergencies ?? null,
+      matchedUserId: matchedUser?.id || null,
+      matchedUserName: matchedUser?.name || null,
+      matchedUserEmail: matchedUser?.email?.trim() || null,
+      alreadySent: logRow?.status === "sent",
+      lastLog: logRow || null
+    };
+  }
+
+  async function checkAndSendMissingShiftReminders(options: { force?: boolean; date?: string } = {}) {
+    const config = getReminderConfig();
+    const force = Boolean(options.force);
+
+    if (!force && !config.enabled) {
+      return { skipped: true, reason: "Rappels automatiques désactivés" };
+    }
+
+    const now = new Date();
+    if (!force && now.getHours() < config.hour) {
+      return { skipped: true, reason: `En attente de l'heure configurée (${config.hour}h00)` };
+    }
+
+    const targetDate = options.date || formatYyyyMmDd(subDaysDate(now, config.delayDays));
+    const candidate = evaluateReminderCandidate(targetDate);
+
+    if (!candidate.hasScheduledDuty || !candidate.personName) {
+      return { skipped: true, date: targetDate, reason: `Aucune garde planifiée trouvée pour le ${targetDate}` };
+    }
+
+    if (candidate.shiftEntered) {
+      return {
+        skipped: true,
+        date: targetDate,
+        personName: candidate.personName,
+        reason: `Garde du ${targetDate} déjà renseignée (${candidate.shiftEmergencies} urgences par ${candidate.shiftEnteredBy || "intervenant"})`
+      };
+    }
+
+    if (!force && candidate.alreadySent) {
+      return { skipped: true, date: targetDate, personName: candidate.personName, reason: `Rappel déjà envoyé le ${candidate.lastLog?.sent_at}` };
+    }
+
+    const nowIso = new Date().toISOString();
+    const upsertLog = db.prepare(`
+      INSERT OR REPLACE INTO shift_reminders_sent (date, person_name, user_id, email, status, error_message, sent_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    if (!candidate.matchedUserId) {
+      const errMsg = `Aucun compte intervenant ne correspond au nom du planning "${candidate.personName}".`;
+      upsertLog.run(targetDate, candidate.personName, null, null, "no_user_match", errMsg, nowIso);
+      log(`>>> REMINDER SKIPPED (${targetDate}): ${errMsg}`);
+      return { sent: false, status: "no_user_match", date: targetDate, personName: candidate.personName, message: errMsg };
+    }
+
+    if (!candidate.matchedUserEmail) {
+      const errMsg = `Aucune adresse email configurée pour ${candidate.matchedUserName} (planning : "${candidate.personName}").`;
+      upsertLog.run(targetDate, candidate.personName, candidate.matchedUserId, null, "no_email", errMsg, nowIso);
+      log(`>>> REMINDER SKIPPED (${targetDate}): ${errMsg}`);
+      return { sent: false, status: "no_email", date: targetDate, personName: candidate.personName, message: errMsg };
+    }
+
+    const emailConfig = getEmailConfig();
+    if (!emailConfig.host || !emailConfig.user || !emailConfig.pass) {
+      const errMsg = "Configuration SMTP manquante (HOST, USER, PASS).";
+      if (force) {
+        upsertLog.run(targetDate, candidate.personName, candidate.matchedUserId, candidate.matchedUserEmail, "error", errMsg, nowIso);
+      }
+      log(`>>> REMINDER FAILED (${targetDate}): ${errMsg}`);
+      return { sent: false, status: "error", date: targetDate, personName: candidate.personName, message: errMsg };
+    }
+
+    const parsedDate = parseIsoLocal(targetDate);
+    const formattedDateFull = formatFullDateFr(parsedDate);
+    const formattedDateShort = formatDdMmYyyy(parsedDate);
+
+    const html = `
+      <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; color: #1e293b;">
+        <h2 style="color: #10b981; border-bottom: 2px solid #10b981; padding-bottom: 10px; margin-top: 0;">
+          Rappel de saisie de garde
+        </h2>
+        <p style="font-size: 15px; line-height: 1.6;">
+          Bonjour <strong>${candidate.matchedUserName}</strong>,
+        </p>
+        <p style="font-size: 15px; line-height: 1.6;">
+          Vous étiez prévu(e) de garde le <strong style="color: #0f172a; text-transform: capitalize;">${formattedDateFull}</strong>, mais le nombre d'appels / d'urgences pour cette garde n'a pas encore été renseigné dans l'application.
+        </p>
+        <div style="background: #f8fafc; border-left: 4px solid #f59e0b; padding: 14px 16px; border-radius: 6px; margin: 20px 0;">
+          <div style="font-size: 12px; color: #64748b; text-transform: uppercase; font-weight: bold;">Garde concernée</div>
+          <div style="font-size: 16px; font-weight: bold; color: #0f172a; margin-top: 4px;">
+            ${formattedDateShort} — Intervenant prévu : ${candidate.personName}
+          </div>
+        </div>
+        <p style="font-size: 14px; line-height: 1.6; color: #475569;">
+          Merci de bien vouloir vous connecter à l'application <strong>Suivi des Gardes</strong> afin d'indiquer le nombre d'urgences effectuées (même s'il y en a eu 0) pour que le suivi mensuel et le calcul des primes soient à jour.
+        </p>
+        <div style="margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #94a3b8; text-align: center;">
+          Ceci est un rappel automatique envoyé ${config.delayDays} jour(s) après la date de garde.
+        </div>
+      </div>
+    `;
+
+    try {
+      const transporter = await createMailTransporter(emailConfig);
+      const mailOptions: any = {
+        from: emailConfig.from,
+        to: candidate.matchedUserEmail,
+        subject: `Rappel : Saisie de garde du ${formattedDateShort} (${candidate.matchedUserName})`,
+        html
+      };
+      if (config.ccAdmin && emailConfig.user && emailConfig.user.toLowerCase() !== candidate.matchedUserEmail.toLowerCase()) {
+        mailOptions.cc = emailConfig.user;
+      }
+
+      await transporter.sendMail(mailOptions);
+      upsertLog.run(targetDate, candidate.personName, candidate.matchedUserId, candidate.matchedUserEmail, "sent", null, nowIso);
+      log(`>>> REMINDER SENT (${targetDate}) to ${candidate.matchedUserName} <${candidate.matchedUserEmail}>`);
+      return {
+        sent: true,
+        status: "sent",
+        date: targetDate,
+        personName: candidate.personName,
+        email: candidate.matchedUserEmail,
+        userName: candidate.matchedUserName,
+        message: `Email de rappel envoyé à ${candidate.matchedUserName} (${candidate.matchedUserEmail})`
+      };
+    } catch (error) {
+      const errMsg = (error as Error).message || "Erreur SMTP";
+      upsertLog.run(targetDate, candidate.personName, candidate.matchedUserId, candidate.matchedUserEmail, "error", errMsg, nowIso);
+      log(`>>> REMINDER ERROR (${targetDate}): ${errMsg}`);
+      return { sent: false, status: "error", date: targetDate, personName: candidate.personName, message: errMsg };
+    }
+  }
+
+  app.get("/api/admin/reminder-settings", (req, res) => {
+    try {
+      res.json(getReminderConfig());
+    } catch (e) {
+      res.status(500).json({ error: (e as Error).message });
+    }
+  });
+
+  app.post("/api/admin/reminder-settings", (req, res) => {
+    try {
+      const { enabled, delayDays, hour, ccAdmin } = req.body;
+      const stmt = db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
+      stmt.run("reminder_enabled", String(Boolean(enabled)));
+      stmt.run("reminder_delay_days", String(Math.max(1, parseInt(delayDays, 10) || 2)));
+      stmt.run("reminder_hour", String(Math.min(23, Math.max(0, parseInt(hour, 10) || 0))));
+      stmt.run("reminder_cc_admin", String(Boolean(ccAdmin)));
+      res.json({ success: true, config: getReminderConfig() });
+    } catch (e) {
+      res.status(500).json({ success: false, message: (e as Error).message });
+    }
+  });
+
+  app.get("/api/admin/reminder-logs", (req, res) => {
+    try {
+      const config = getReminderConfig();
+      const targetDate = formatYyyyMmDd(subDaysDate(new Date(), config.delayDays));
+      const preview = evaluateReminderCandidate(targetDate);
+      const logs = db.prepare("SELECT * FROM shift_reminders_sent ORDER BY date DESC LIMIT 20").all();
+      res.json({ preview, logs, config });
+    } catch (e) {
+      res.status(500).json({ error: (e as Error).message });
+    }
+  });
+
+  app.post("/api/admin/check-reminders-now", async (req, res) => {
+    try {
+      const { date } = req.body || {};
+      const result = await checkAndSendMissingShiftReminders({ force: true, date });
+      res.json({ success: Boolean((result as any).sent), ...result });
+    } catch (e) {
+      res.status(500).json({ success: false, message: (e as Error).message });
+    }
+  });
+
+  // Hourly cron job to check J-2 missing shift reports and send reminder emails
+  cron.schedule("0 * * * *", () => {
+    checkAndSendMissingShiftReminders().catch(err => {
+      console.error(">>> Hourly reminder cron failed:", err);
+    });
+  });
+
+  // Also check once 30s after startup (respects enabled flag, configured hour, and deduplication)
+  setTimeout(() => {
+    checkAndSendMissingShiftReminders().catch(err => {
+      console.error(">>> Startup reminder check failed:", err);
+    });
+  }, 30000);
 
   // 3. Shifts API
   app.get("/api/summary/:month", (req, res) => {
@@ -880,10 +1353,10 @@ async function startServer() {
     return false;
   }
 
-  function normalizeDateString(rawDate: any, targetMonth?: string): string | null {
+  function normalizeDateString(rawDate: any, targetMonth?: string, XLSX?: any): string | null {
     if (!rawDate) return null;
     if (rawDate instanceof Date && !isNaN(rawDate.getTime())) {
-      return format(rawDate, "yyyy-MM-dd");
+      return formatYyyyMmDd(rawDate);
     }
 
     const str = String(rawDate).trim();
@@ -911,7 +1384,7 @@ async function startServer() {
     }
 
     const num = Number(str);
-    if (!isNaN(num) && num > 30000 && num < 60000) {
+    if (!isNaN(num) && num > 30000 && num < 60000 && XLSX) {
       try {
         const parsed = (XLSX.SSF as any).parse_date_code(num);
         if (parsed) {
@@ -932,7 +1405,7 @@ async function startServer() {
   // - GARDE row (optional daytime guard)
   // - DOUBLAGE row (optional backup)
   // - NUIT row (on-call doctor/practitioner for the night)
-  function parseCalendarGridSheet(sheet: XLSX.WorkSheet, defaultYearMonth?: string): Array<{ date: string; person: string }> {
+  function parseCalendarGridSheet(sheet: any, defaultYearMonth: string | undefined, XLSX: any): Array<{ date: string; person: string }> {
     const rawData: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" }) as any[][];
     if (!rawData || rawData.length === 0) return [];
 
@@ -1106,7 +1579,8 @@ async function startServer() {
   }
 
   // Parse Excel or CSV buffer natively (supports both calendar grid matrix and list formats)
-  function parseExcelSchedule(fileBuffer: Buffer, targetMonth?: string): Array<{ date: string; person: string }> {
+  async function parseExcelSchedule(fileBuffer: Buffer, targetMonth?: string): Promise<Array<{ date: string; person: string }>> {
+    const XLSX = await getXlsx();
     const workbook = XLSX.read(fileBuffer, { type: "buffer", cellDates: true });
     const sheetNames = workbook.SheetNames;
     if (!sheetNames || sheetNames.length === 0) return [];
@@ -1129,7 +1603,7 @@ async function startServer() {
     for (const sName of sheetsToTry) {
       const sheet = workbook.Sheets[sName];
       if (!sheet) continue;
-      const gridDuties = parseCalendarGridSheet(sheet, targetMonth);
+      const gridDuties = parseCalendarGridSheet(sheet, targetMonth, XLSX);
       if (gridDuties && gridDuties.length >= 3) {
         const map = new Map<string, string>();
         for (const item of gridDuties) {
@@ -1186,7 +1660,7 @@ async function startServer() {
       if (!rawDate || !rawPerson) {
         const values = Object.values(row).map(v => String(v).trim()).filter(Boolean);
         if (values.length >= 2) {
-          if (normalizeDateString(values[0], targetMonth)) {
+          if (normalizeDateString(values[0], targetMonth, XLSX)) {
             rawDate = values[0];
             rawPerson = values[1];
             if (values[2]) rawSlot = values[2];
@@ -1196,7 +1670,7 @@ async function startServer() {
 
       if (!rawDate || !rawPerson) continue;
 
-      const dateStr = normalizeDateString(rawDate, targetMonth);
+      const dateStr = normalizeDateString(rawDate, targetMonth, XLSX);
       if (!dateStr) continue;
 
       const slotNorm = rawSlot.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -1217,7 +1691,7 @@ async function startServer() {
     const dutiesMap = new Map<string, { date: string; person: string }>();
 
     for (const item of rawDuties) {
-      const d = parseISO(item.date);
+      const d = parseIsoLocal(item.date);
       const isSunday = d.getDay() === 0;
       const isHoliday = isFrenchPublicHoliday(d);
 
@@ -1324,7 +1798,7 @@ async function startServer() {
   });
 
   // Manual Excel file upload & instant import
-  app.post("/api/plannings/import-excel", (req, res) => {
+  app.post("/api/plannings/import-excel", async (req, res) => {
     try {
       const { fileBase64, month, fileName } = req.body;
       if (!fileBase64) {
@@ -1333,7 +1807,7 @@ async function startServer() {
 
       const cleanBase64 = fileBase64.replace(/^data:.*?;base64,/, '');
       const fileBuffer = Buffer.from(cleanBase64, 'base64');
-      const duties = parseExcelSchedule(fileBuffer, month);
+      const duties = await parseExcelSchedule(fileBuffer, month);
 
       if (duties.length === 0) {
         return res.status(422).json({
@@ -1408,7 +1882,7 @@ async function startServer() {
       }
 
       const fileBuffer = fs.readFileSync(fullPath);
-      const duties = parseExcelSchedule(fileBuffer, month);
+      const duties = await parseExcelSchedule(fileBuffer, month);
 
       if (duties.length === 0) {
         return res.status(422).json({
@@ -1594,17 +2068,30 @@ async function startServer() {
   });
 
   // 5. Static files / Vite
+  let shouldWarmVite = false;
+  let vitePromise: Promise<any> | null = null;
+  const getVite = () => {
+    if (!vitePromise) {
+      vitePromise = import("vite").then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: { middlewareMode: true },
+          appType: "spa",
+        })
+      );
+    }
+    return vitePromise;
+  };
+
   try {
     const distPath = path.resolve(root, "dist");
     const indexPath = path.join(distPath, "index.html");
     const hasDist = fs.existsSync(indexPath);
-    
+
     // Use production static serving if dist exists, regardless of NODE_ENV
-    // This is safer in the shared environment where build might exist but NODE_ENV might not be set
     if (hasDist) {
       log(">>> SERVING STATIC FILES FROM DIST");
       app.use(express.static(distPath));
-      
+
       // SPA Fallback for production
       app.get("*", (req, res, next) => {
         if (req.url.startsWith('/api') || req.url.startsWith('/ping') || req.url.startsWith('/debug')) return next();
@@ -1612,30 +2099,32 @@ async function startServer() {
         res.sendFile(indexPath, (err) => {
           if (err) {
             log(`>>> ERROR SENDING index.html: ${(err as Error).message}`);
-            next(); // Fallback to next route (which will be the 404 handler)
+            next();
           }
         });
       });
     } else {
-      log(">>> DIST NOT FOUND - STARTING VITE DEVELOPMENT SERVER");
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: "spa",
+      log(">>> DIST NOT FOUND - INITIALIZING VITE MIDDLEWARE ASYNC");
+      shouldWarmVite = true;
+      app.use((req, res, next) => {
+        getVite()
+          .then((vite) => vite.middlewares(req, res, next))
+          .catch(next);
       });
-      app.use(vite.middlewares);
-      
+
       // SPA Fallback for development
       app.get('*', async (req, res, next) => {
         const url = req.originalUrl;
         if (url.startsWith('/api') || url.startsWith('/ping') || url.startsWith('/debug')) return next();
-        
+
         try {
           const devIndexPath = path.resolve(root, 'index.html');
           if (!fs.existsSync(devIndexPath)) {
             log(`>>> ERROR: dev index.html not found at ${devIndexPath}`);
             return next();
           }
-          
+
+          const vite = await getVite();
           let template = fs.readFileSync(devIndexPath, 'utf-8');
           template = await vite.transformIndexHtml(url, template);
           res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
@@ -1649,10 +2138,6 @@ async function startServer() {
     log(`>>> FAILED TO INITIALIZE VITE/STATIC SERVING: ${(err as Error).message}`);
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    log(`>>> SERVER LISTENING ON PORT ${PORT}`);
-  });
-
   // Global fallback for anything not caught
   app.use((req, res) => {
     log(`>>> 404 NOT FOUND: ${req.method} ${req.url}`);
@@ -1661,6 +2146,16 @@ async function startServer() {
     }
     res.status(404).send(`Désolé, la page "${req.url}" est introuvable sur ce serveur. (Express 404)`);
   });
+
+  app.listen(PORT, "0.0.0.0", () => {
+    log(`>>> SERVER LISTENING ON PORT ${PORT}`);
+    if (shouldWarmVite) {
+      getVite().catch(err => log(`>>> VITE WARMUP ERROR: ${(err as Error).message}`));
+    }
+  });
 }
 
-startServer().catch(console.error);
+startServer().catch((err) => {
+  console.error(">>> FATAL STARTUP ERROR:", err);
+  process.exit(1);
+});

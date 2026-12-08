@@ -35,7 +35,9 @@ import {
   FileUp,
   Sparkles,
   HardDrive,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Bell,
+  Clock
 } from 'lucide-react';
 import { 
   format, 
@@ -173,11 +175,61 @@ export default function App() {
   );
 }
 
+const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const SESSION_USER_KEY = 'guard_user';
+const SESSION_ACTIVITY_KEY = 'guard_last_activity';
+declare const __APP_VERSION__: string;
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
+
+function normalizePersonText(str: string): string {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[-_.,'/()]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function doesUserMatchScheduledName(currentUser: User | null, scheduledName?: string): boolean {
+  if (!currentUser || !scheduledName) return true;
+  const userTokens = normalizePersonText(currentUser.name).split(' ').filter(Boolean);
+  const userNameCompact = userTokens.join('');
+  const usernameNorm = normalizePersonText(currentUser.username);
+  const codeNorm = normalizePersonText(currentUser.code);
+
+  const schedNorm = normalizePersonText(scheduledName);
+  const schedTokens = schedNorm.split(' ').filter(Boolean);
+  const schedCompact = schedTokens.join('');
+
+  if (!schedNorm) return true;
+  if (schedCompact === userNameCompact || schedNorm === usernameNorm || schedNorm === codeNorm) return true;
+  return schedTokens.some(t => t.length >= 2 && (userTokens.includes(t) || t === usernameNorm));
+}
+
 function AppContent() {
   const [user, setUser] = useState<User | null>(() => {
     try {
-      const saved = localStorage.getItem('guard_user');
-      return saved ? JSON.parse(saved) : null;
+      // Nettoyer l'ancien localStorage persistant qui gardait la session ouverte après fermeture
+      localStorage.removeItem(SESSION_USER_KEY);
+      localStorage.removeItem(SESSION_ACTIVITY_KEY);
+
+      const saved = sessionStorage.getItem(SESSION_USER_KEY);
+      const lastActivityRaw = sessionStorage.getItem(SESSION_ACTIVITY_KEY);
+      if (!saved || !lastActivityRaw) {
+        sessionStorage.removeItem(SESSION_USER_KEY);
+        sessionStorage.removeItem(SESSION_ACTIVITY_KEY);
+        return null;
+      }
+
+      const lastActivity = parseInt(lastActivityRaw, 10);
+      if (isNaN(lastActivity) || Date.now() - lastActivity >= INACTIVITY_TIMEOUT_MS) {
+        sessionStorage.removeItem(SESSION_USER_KEY);
+        sessionStorage.removeItem(SESSION_ACTIVITY_KEY);
+        return null;
+      }
+
+      return JSON.parse(saved);
     } catch (e) {
       console.error("Failed to parse saved user", e);
       return null;
@@ -186,13 +238,19 @@ function AppContent() {
 
   useEffect(() => {
     try {
+      localStorage.removeItem(SESSION_USER_KEY);
+      localStorage.removeItem(SESSION_ACTIVITY_KEY);
       if (user) {
-        localStorage.setItem('guard_user', JSON.stringify(user));
+        sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(user));
+        if (!sessionStorage.getItem(SESSION_ACTIVITY_KEY)) {
+          sessionStorage.setItem(SESSION_ACTIVITY_KEY, String(Date.now()));
+        }
       } else {
-        localStorage.removeItem('guard_user');
+        sessionStorage.removeItem(SESSION_USER_KEY);
+        sessionStorage.removeItem(SESSION_ACTIVITY_KEY);
       }
     } catch (e) {
-      console.error("LocalStorage sync error:", e);
+      console.error("SessionStorage sync error:", e);
     }
   }, [user]);
   const [username, setUsername] = useState('');
@@ -446,41 +504,101 @@ function AppContent() {
     amount2: 60,
     enabled2: false
   });
+  const [reminderSettings, setReminderSettings] = useState({
+    enabled: true,
+    delayDays: 2,
+    hour: 9,
+    ccAdmin: false
+  });
+  const [reminderPreview, setReminderPreview] = useState<any>(null);
+  const [reminderLogs, setReminderLogs] = useState<any[]>([]);
+  const [checkingReminders, setCheckingReminders] = useState(false);
+  const [monthlyReportSettings, setMonthlyReportSettings] = useState({
+    enabled: true,
+    dayOfMonth: 12,
+    hour: 0,
+    minute: 1,
+    includeUsers: true,
+    lastSentMonth: null as string | null,
+    lastSentAt: null as string | null,
+    lastStatus: null as string | null,
+    lastError: null as string | null,
+  });
 
-  const handleLogout = () => {
+  const handleLogout = (reason?: string) => {
+    try {
+      sessionStorage.removeItem(SESSION_USER_KEY);
+      sessionStorage.removeItem(SESSION_ACTIVITY_KEY);
+      localStorage.removeItem(SESSION_USER_KEY);
+      localStorage.removeItem(SESSION_ACTIVITY_KEY);
+    } catch (e) {}
     setUser(null);
     setUsername('');
     setPassword('');
     setView('report');
+    setError(reason || '');
   };
 
   useEffect(() => {
     if (!user) return;
 
-    let timeoutId: NodeJS.Timeout;
+    let lastActivity = parseInt(sessionStorage.getItem(SESSION_ACTIVITY_KEY) || '', 10);
+    if (isNaN(lastActivity)) {
+      lastActivity = Date.now();
+      sessionStorage.setItem(SESSION_ACTIVITY_KEY, String(lastActivity));
+    }
 
-    const resetTimer = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        handleLogout();
-        setMessage({ type: 'error', text: "Déconnexion automatique après 5 minutes d'inactivité." });
-        setTimeout(() => setMessage(null), 5000);
-      }, 5 * 60 * 1000); // 5 minutes
+    const checkExpiration = (): boolean => {
+      const stored = parseInt(sessionStorage.getItem(SESSION_ACTIVITY_KEY) || '', 10);
+      const refTime = isNaN(stored) ? lastActivity : stored;
+      if (Date.now() - refTime >= INACTIVITY_TIMEOUT_MS) {
+        handleLogout("Déconnexion automatique après 5 minutes d'inactivité.");
+        return true;
+      }
+      return false;
+    };
+
+    // Vérifier immédiatement au montage
+    if (checkExpiration()) return;
+
+    let lastWrite = 0;
+    const handleUserActivity = () => {
+      // Vérifier AVANT de réinitialiser (critique si le PC sort de veille ou d'un onglet inactif)
+      if (checkExpiration()) return;
+
+      const now = Date.now();
+      lastActivity = now;
+      if (now - lastWrite >= 1000) {
+        lastWrite = now;
+        try {
+          sessionStorage.setItem(SESSION_ACTIVITY_KEY, String(now));
+        } catch (e) {}
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible' || document.hasFocus()) {
+        checkExpiration();
+      }
     };
 
     const events = ['mousedown', 'keydown', 'scroll', 'touchstart', 'mousemove', 'click'];
-    
     events.forEach(event => {
-      window.addEventListener(event, resetTimer);
+      window.addEventListener(event, handleUserActivity, { passive: true });
     });
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
 
-    resetTimer();
+    // Contrôle régulier de l'horloge réelle toutes les 5 secondes
+    const intervalId = setInterval(checkExpiration, 5000);
 
     return () => {
-      if (timeoutId) clearTimeout(timeoutId);
+      clearInterval(intervalId);
       events.forEach(event => {
-        window.removeEventListener(event, resetTimer);
+        window.removeEventListener(event, handleUserActivity);
       });
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
     };
   }, [user]);
 
@@ -512,8 +630,107 @@ function AppContent() {
       fetchAdditionalEmails().catch(err => console.error("Effect fetchAdditionalEmails error:", err));
       fetchEmailSettings().catch(err => console.error("Effect fetchEmailSettings error:", err));
       fetchBonusSettings().catch(err => console.error("Effect fetchBonusSettings error:", err));
+      fetchReminderData().catch(err => console.error("Effect fetchReminderData error:", err));
+      fetchMonthlyReportSettings().catch(err => console.error("Effect fetchMonthlyReportSettings error:", err));
     }
   }, [user, view]);
+
+  const fetchMonthlyReportSettings = async () => {
+    try {
+      const res = await fetch('/api/admin/monthly-report-settings');
+      if (!res.ok) throw new Error('Failed to fetch monthly report settings');
+      const data = await res.json();
+      setMonthlyReportSettings(prev => ({ ...prev, ...data }));
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleSaveMonthlyReportSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    try {
+      const res = await fetch('/api/admin/monthly-report-settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(monthlyReportSettings),
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (data.config) setMonthlyReportSettings(prev => ({ ...prev, ...data.config }));
+        setMessage({ type: 'success', text: 'Programmation de l\'envoi mensuel enregistrée !' });
+      } else {
+        setMessage({ type: 'error', text: data.message || 'Erreur lors de l\'enregistrement' });
+      }
+    } catch (err) {
+      setMessage({ type: 'error', text: 'Erreur lors de l\'enregistrement' });
+    } finally {
+      setLoading(false);
+      setTimeout(() => setMessage(null), 3000);
+    }
+  };
+
+  const fetchReminderData = async () => {
+    try {
+      const res = await fetch('/api/admin/reminder-logs');
+      if (!res.ok) throw new Error('Failed to fetch reminder logs');
+      const data = await res.json();
+      if (data.config) setReminderSettings(data.config);
+      if (data.preview) setReminderPreview(data.preview);
+      if (Array.isArray(data.logs)) setReminderLogs(data.logs);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const handleSaveReminderSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    try {
+      const res = await fetch('/api/admin/reminder-settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(reminderSettings),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setMessage({ type: 'success', text: 'Paramètres des rappels automatiques enregistrés !' });
+        await fetchReminderData();
+      } else {
+        setMessage({ type: 'error', text: data.message || 'Erreur lors de l\'enregistrement' });
+      }
+    } catch (err) {
+      setMessage({ type: 'error', text: 'Erreur lors de l\'enregistrement' });
+    } finally {
+      setLoading(false);
+      setTimeout(() => setMessage(null), 3000);
+    }
+  };
+
+  const handleCheckRemindersNow = async () => {
+    setCheckingReminders(true);
+    try {
+      const res = await fetch('/api/admin/check-reminders-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (data.sent) {
+        setMessage({ type: 'success', text: data.message || 'Rappel envoyé avec succès !' });
+      } else if (data.skipped) {
+        setMessage({ type: 'success', text: data.reason || 'Aucun rappel nécessaire pour cette date.' });
+      } else {
+        setMessage({ type: 'error', text: data.message || 'Impossible d\'envoyer le rappel.' });
+      }
+      await fetchReminderData();
+    } catch (err) {
+      setMessage({ type: 'error', text: 'Erreur lors de la vérification des rappels.' });
+    } finally {
+      setCheckingReminders(false);
+      setTimeout(() => setMessage(null), 5000);
+    }
+  };
 
   const fetchBonusSettings = async () => {
     try {
@@ -959,6 +1176,10 @@ function AppContent() {
       });
       const data = await res.json();
       if (data.success) {
+        try {
+          sessionStorage.setItem(SESSION_ACTIVITY_KEY, String(Date.now()));
+        } catch (e) {}
+        setError('');
         setUser(data.user);
       } else {
         setError(data.message || 'Échec de la connexion');
@@ -1184,7 +1405,7 @@ function AppContent() {
           </form>
           
           <div className="mt-8 pt-6 border-t border-zinc-800 text-center">
-            <p className="text-zinc-500 text-xs">Admin : jrb</p>
+            <p className="text-zinc-500 text-xs">Admin : jrb • Version {APP_VERSION}</p>
           </div>
         </motion.div>
       </div>
@@ -1208,7 +1429,12 @@ function AppContent() {
             <Activity className="text-white w-6 h-6" />
           </div>
           <div>
-            <h2 className="font-bold text-lg leading-none">Suivi des Gardes</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="font-bold text-lg leading-none">Suivi des Gardes</h2>
+              <span className="text-[11px] font-mono text-zinc-400 bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 rounded">
+                v{APP_VERSION}
+              </span>
+            </div>
             <p className="text-xs text-zinc-500 mt-1">Connecté en tant que <span className="text-zinc-300 font-medium">{user.name} ({user.code})</span></p>
           </div>
         </div>
@@ -1244,18 +1470,20 @@ function AppContent() {
           {user.username === 'jrb' && (
             <button 
               onClick={() => setView(view === 'users' ? 'report' : 'users')}
-              className="hidden md:flex items-center gap-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 px-4 py-2 rounded-lg border border-zinc-800 transition-all text-sm"
+              className="flex items-center gap-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 px-3 md:px-4 py-2 rounded-lg border border-zinc-800 transition-all text-sm"
+              title="Gestion des intervenants, emails, comptabilisation et rappels"
             >
               <Users size={18} />
-              {view === 'users' ? 'Retour' : 'Gestion Intervenants'}
+              <span className="hidden sm:inline">{view === 'users' ? 'Retour' : 'Gestion Intervenants'}</span>
             </button>
           )}
           <button 
             onClick={() => setView(view === 'report' ? 'summary' : 'report')}
-            className="hidden md:flex items-center gap-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 px-4 py-2 rounded-lg border border-zinc-800 transition-all text-sm"
+            className="flex items-center gap-2 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 px-3 md:px-4 py-2 rounded-lg border border-zinc-800 transition-all text-sm"
+            title={view === 'report' ? 'Résumé Mensuel' : 'Saisir une Garde'}
           >
             {view === 'report' ? <FileText size={18} /> : <CalendarIcon size={18} />}
-            {view === 'report' ? 'Résumé Mensuel' : 'Saisir une Garde'}
+            <span className="hidden sm:inline">{view === 'report' ? 'Résumé Mensuel' : 'Saisir une Garde'}</span>
           </button>
           <button 
             onClick={generatePDF}
@@ -1273,7 +1501,7 @@ function AppContent() {
             <Settings size={20} />
           </button>
           <button 
-            onClick={handleLogout}
+            onClick={() => handleLogout()}
             className="p-2 text-zinc-500 hover:text-red-400 transition-colors"
             title="Déconnexion"
           >
@@ -1407,7 +1635,27 @@ function AppContent() {
                 </form>
               </div>
 
-              {/* Message was here, removed to be global */}
+              {user.username === 'jrb' && (
+                <div className="md:col-span-2 bg-zinc-900 border border-emerald-500/25 rounded-2xl p-6 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                      <Mail className="text-emerald-400" size={20} />
+                      Paramétrage Emails, Comptabilisation & Rappels (Admin)
+                    </h3>
+                    <p className="text-sm text-zinc-400 mt-1">
+                      Configurez le serveur SMTP, les destinataires de comptabilisation, l'envoi automatique mensuel et les rappels J+2 dans l'onglet <strong>Gestion Intervenants</strong>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setView('users')}
+                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition-all shrink-0 flex items-center justify-center gap-2"
+                  >
+                    <Users size={18} />
+                    <span>Ouvrir la configuration</span>
+                  </button>
+                </div>
+              )}
             </motion.div>
           ) : view === 'users' && user.username === 'jrb' ? (
             <motion.div 
@@ -1594,6 +1842,145 @@ function AppContent() {
                     </div>
                   </div>
                 </div>
+
+                {/* Monthly Automatic Accounting Report Section */}
+                <div className="mt-8 bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
+                  <div className="p-6 border-b border-zinc-800 flex items-center justify-between flex-wrap gap-4">
+                    <div>
+                      <h3 className="text-xl font-bold flex items-center gap-2">
+                        <Mail className="text-emerald-400" size={20} />
+                        Envoi Automatique Mensuel (Comptabilisation)
+                      </h3>
+                      <p className="text-xs text-zinc-500 mt-1 italic">
+                        Envoie automatiquement le récapitulatif des gardes et primes du mois précédent aux destinataires configurés.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={monthlyReportSettings.enabled}
+                        onChange={(e) => setMonthlyReportSettings({ ...monthlyReportSettings, enabled: e.target.checked })}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-zinc-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                      <span className="ml-2.5 text-xs font-bold text-zinc-300">
+                        {monthlyReportSettings.enabled ? 'Activé' : 'Désactivé'}
+                      </span>
+                    </label>
+                  </div>
+                  <div className="p-6 space-y-5">
+                    <form onSubmit={handleSaveMonthlyReportSettings} className="space-y-4">
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div className="space-y-1">
+                          <label className="text-xs font-semibold text-zinc-500 uppercase tracking-wider ml-1">
+                            Jour du mois (1 - 28)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={28}
+                            value={monthlyReportSettings.dayOfMonth}
+                            onChange={(e) => setMonthlyReportSettings({
+                              ...monthlyReportSettings,
+                              dayOfMonth: Math.min(28, Math.max(1, parseInt(e.target.value, 10) || 12))
+                            })}
+                            className="w-full bg-zinc-800 border border-zinc-700 text-white rounded-xl px-4 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-xs font-semibold text-zinc-500 uppercase tracking-wider ml-1">
+                            Heure (0 - 23h)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={23}
+                            value={monthlyReportSettings.hour}
+                            onChange={(e) => setMonthlyReportSettings({
+                              ...monthlyReportSettings,
+                              hour: Math.min(23, Math.max(0, parseInt(e.target.value, 10) || 0))
+                            })}
+                            className="w-full bg-zinc-800 border border-zinc-700 text-white rounded-xl px-4 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-xs font-semibold text-zinc-500 uppercase tracking-wider ml-1">
+                            Minute (0 - 59)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={59}
+                            value={monthlyReportSettings.minute}
+                            onChange={(e) => setMonthlyReportSettings({
+                              ...monthlyReportSettings,
+                              minute: Math.min(59, Math.max(0, parseInt(e.target.value, 10) || 0))
+                            })}
+                            className="w-full bg-zinc-800 border border-zinc-700 text-white rounded-xl px-4 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="flex items-center gap-2.5 text-sm text-zinc-300 cursor-pointer pt-1">
+                        <input
+                          type="checkbox"
+                          checked={monthlyReportSettings.includeUsers}
+                          onChange={(e) => setMonthlyReportSettings({ ...monthlyReportSettings, includeUsers: e.target.checked })}
+                          className="w-4 h-4 rounded border-zinc-700 bg-zinc-800 text-emerald-500 focus:ring-emerald-500/50"
+                        />
+                        <span>Inclure tous les intervenants ayant un email (en plus des Destinataires Supplémentaires ci-dessus)</span>
+                      </label>
+
+                      <div className="p-3.5 bg-zinc-800/50 border border-zinc-700/60 rounded-xl text-xs text-zinc-300 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          Planification actuelle :{' '}
+                          <strong className="text-emerald-400">
+                            {monthlyReportSettings.enabled
+                              ? `Le ${monthlyReportSettings.dayOfMonth} de chaque mois à ${String(monthlyReportSettings.hour).padStart(2, '0')}h${String(monthlyReportSettings.minute).padStart(2, '0')}`
+                              : 'Désactivé'}
+                          </strong>
+                        </span>
+                        {monthlyReportSettings.lastSentMonth && (
+                          <span className="text-zinc-400">
+                            Dernier traitement ({monthlyReportSettings.lastSentMonth}) :{' '}
+                            <strong className={
+                              monthlyReportSettings.lastStatus === 'sent'
+                                ? 'text-emerald-400'
+                                : monthlyReportSettings.lastStatus === 'error'
+                                ? 'text-red-400'
+                                : 'text-amber-300'
+                            }>
+                              {monthlyReportSettings.lastStatus === 'sent'
+                                ? 'Envoyé'
+                                : monthlyReportSettings.lastStatus === 'error'
+                                ? `Erreur (${monthlyReportSettings.lastError || 'SMTP'})`
+                                : 'Ignoré'}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => { handleSendMonthlyReport().catch(() => {}); }}
+                          disabled={loading}
+                          className="flex items-center gap-2 px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded-xl text-sm font-bold transition-all disabled:opacity-50"
+                        >
+                          <Mail size={16} />
+                          <span>Envoyer maintenant ({format(currentMonth, 'MMMM yyyy', { locale: fr })})</span>
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className="px-6 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition-all shadow-lg shadow-emerald-600/20 disabled:opacity-50"
+                        >
+                          Enregistrer la programmation
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
                 
                 {/* Bonus Configuration Section */}
                 <div className="mt-8 bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
@@ -1762,6 +2149,172 @@ function AppContent() {
                   </div>
                 </div>
 
+                {/* Automatic Shift Reminders Section */}
+                <div className="mt-8 bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
+                  <div className="p-6 border-b border-zinc-800 flex items-center justify-between flex-wrap gap-4">
+                    <div>
+                      <h3 className="text-xl font-bold flex items-center gap-2">
+                        <Bell className="text-amber-400" size={20} />
+                        Rappels Automatiques (Gardes non saisies)
+                      </h3>
+                      <p className="text-xs text-zinc-500 mt-1 italic">
+                        Envoie automatiquement un email de rappel à l'intervenant prévu si son nombre d'urgences n'est pas renseigné après la garde.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={reminderSettings.enabled}
+                        onChange={(e) => setReminderSettings({ ...reminderSettings, enabled: e.target.checked })}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-zinc-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                      <span className="ml-2.5 text-xs font-bold text-zinc-300">
+                        {reminderSettings.enabled ? 'Activé' : 'Désactivé'}
+                      </span>
+                    </label>
+                  </div>
+                  <div className="p-6 space-y-6">
+                    <form onSubmit={handleSaveReminderSettings} className="space-y-4">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="space-y-1">
+                          <label className="text-xs font-semibold text-zinc-500 uppercase tracking-wider ml-1">
+                            Délai après la garde (jours)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={14}
+                            value={reminderSettings.delayDays}
+                            onChange={(e) => setReminderSettings({ ...reminderSettings, delayDays: Math.max(1, parseInt(e.target.value, 10) || 2) })}
+                            className="w-full bg-zinc-800 border border-zinc-700 text-white rounded-xl px-4 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-xs font-semibold text-zinc-500 uppercase tracking-wider ml-1">
+                            Heure de vérification / d'envoi (0-23h)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={23}
+                            value={reminderSettings.hour}
+                            onChange={(e) => setReminderSettings({ ...reminderSettings, hour: Math.min(23, Math.max(0, parseInt(e.target.value, 10) || 0)) })}
+                            className="w-full bg-zinc-800 border border-zinc-700 text-white rounded-xl px-4 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="flex items-center gap-2.5 text-sm text-zinc-300 cursor-pointer pt-1">
+                        <input
+                          type="checkbox"
+                          checked={reminderSettings.ccAdmin}
+                          onChange={(e) => setReminderSettings({ ...reminderSettings, ccAdmin: e.target.checked })}
+                          className="w-4 h-4 rounded border-zinc-700 bg-zinc-800 text-emerald-500 focus:ring-emerald-500/50"
+                        />
+                        <span>Mettre l'adresse d'envoi SMTP en copie (CC) lors des rappels</span>
+                      </label>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => { handleCheckRemindersNow().catch(() => {}); }}
+                          disabled={checkingReminders}
+                          className="flex items-center gap-2 px-4 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-sm font-bold transition-all disabled:opacity-50"
+                        >
+                          {checkingReminders ? <RefreshCw size={16} className="animate-spin" /> : <Mail size={16} />}
+                          <span>Vérifier & Envoyer (J-{reminderSettings.delayDays})</span>
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className="px-6 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition-all shadow-lg shadow-emerald-600/20 disabled:opacity-50"
+                        >
+                          Enregistrer les rappels
+                        </button>
+                      </div>
+                    </form>
+
+                    {reminderPreview && (
+                      <div className="p-4 bg-zinc-800/50 border border-zinc-700/60 rounded-xl space-y-2 text-xs">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                          <span className="font-bold text-zinc-300 flex items-center gap-1.5">
+                            <Clock size={14} className="text-amber-400" />
+                            Contrôle du jour (garde du {reminderPreview.date}) :
+                          </span>
+                          {reminderPreview.shiftEntered ? (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-semibold">
+                              Déjà renseignée ({reminderPreview.shiftEmergencies} urgences)
+                            </span>
+                          ) : reminderPreview.alreadySent ? (
+                            <span className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 font-semibold">
+                              Rappel déjà envoyé
+                            </span>
+                          ) : reminderPreview.hasScheduledDuty ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                              Non saisie — Rappel prévu
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-zinc-700/50 text-zinc-400 font-semibold">
+                              Aucune garde planifiée
+                            </span>
+                          )}
+                        </div>
+                        {reminderPreview.hasScheduledDuty && (
+                          <div className="text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">
+                            <span>Planning : <strong className="text-white">{reminderPreview.personName}</strong></span>
+                            <span>
+                              Compte associé :{' '}
+                              {reminderPreview.matchedUserName ? (
+                                <strong className="text-emerald-400">
+                                  {reminderPreview.matchedUserName} ({reminderPreview.matchedUserEmail || 'Email manquant !'})
+                                </strong>
+                              ) : (
+                                <strong className="text-red-400">Aucun compte trouvé</strong>
+                              )}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {reminderLogs.length > 0 && (
+                      <div className="space-y-2">
+                        <h4 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
+                          Historique des rappels récents
+                        </h4>
+                        <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                          {reminderLogs.map((logItem) => (
+                            <div
+                              key={logItem.date}
+                              className="flex items-center justify-between gap-3 p-2.5 bg-zinc-800/40 rounded-lg border border-zinc-700/40 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-mono text-zinc-300 mr-2">{logItem.date}</span>
+                                <span className="font-semibold text-white">{logItem.person_name}</span>
+                                {logItem.email && <span className="text-zinc-400 ml-2">({logItem.email})</span>}
+                                {logItem.error_message && (
+                                  <p className="text-[11px] text-red-400 mt-0.5 truncate">{logItem.error_message}</p>
+                                )}
+                              </div>
+                              <span
+                                className={cn(
+                                  "px-2 py-0.5 rounded font-semibold shrink-0",
+                                  logItem.status === 'sent'
+                                    ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                                    : "bg-red-500/15 text-red-400 border border-red-500/30"
+                                )}
+                              >
+                                {logItem.status === 'sent' ? 'Envoyé' : logItem.status === 'no_email' ? 'Sans email' : logItem.status === 'no_user_match' ? 'Non associé' : 'Erreur'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
                 {/* Backup & Restore Section */}
                 <div className="mt-8 bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
                   <div className="p-6 border-b border-zinc-800">
@@ -1833,7 +2386,7 @@ function AppContent() {
                         Répertoire des Plannings sur NAS Synology
                       </h3>
                       <p className="text-xs text-zinc-500 mt-1">
-                        Lecture automatique des plannings de garde PDF générés dans le dossier partagé de votre NAS.
+                        Lecture locale et automatique des plannings de garde Excel (.xlsx, .xls, .csv) déposés dans le dossier partagé de votre NAS.
                       </p>
                     </div>
                     <div>
@@ -1880,7 +2433,7 @@ function AppContent() {
                         Fonctionnement sur votre NAS Synology :
                       </p>
                       <p>
-                        Lorsque l'application de plannings dépose un nouveau PDF dans ce dossier, le Gestionnaire de Gardes le repère automatiquement selon le mois en cours et en extrait les intervenants grâce à l'IA.
+                        Lorsque vous déposez un planning Excel (.xlsx, .xls, .csv) dans ce dossier, le Gestionnaire de Gardes le repère automatiquement selon le mois en cours et en extrait les intervenants localement, sans aucune IA ni service externe payant.
                       </p>
                       <p>
                         Configuration dans votre fichier <code>docker-compose.yml</code> :
@@ -2215,17 +2768,52 @@ volumes:
                         <motion.div 
                           initial={{ opacity: 0, y: 5 }}
                           animate={{ opacity: 1, y: 0 }}
-                          className="mt-4 p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-center justify-between"
+                          className="mt-4 space-y-2"
                         >
-                          <div className="flex items-center gap-2 text-amber-300 font-medium text-xs">
-                            <UserIcon size={14} className="text-amber-400" />
-                            <span>Intervenant prévu au planning :</span>
+                          <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-center justify-between">
+                            <div className="flex items-center gap-2 text-amber-300 font-medium text-xs">
+                              <UserIcon size={14} className="text-amber-400" />
+                              <span>Intervenant prévu au planning :</span>
+                            </div>
+                            <span className="text-xs font-bold text-amber-300 bg-amber-500/20 px-2 py-0.5 rounded border border-amber-500/30">
+                              {scheduledNotes[format(selectedDate, 'yyyy-MM-dd')]}
+                            </span>
                           </div>
-                          <span className="text-xs font-bold text-amber-300 bg-amber-500/20 px-2 py-0.5 rounded border border-amber-500/30">
-                            {scheduledNotes[format(selectedDate, 'yyyy-MM-dd')]}
-                          </span>
+
+                          {!doesUserMatchScheduledName(user, scheduledNotes[format(selectedDate, 'yyyy-MM-dd')]) && (
+                            <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl text-xs text-red-300 space-y-2">
+                              <div className="flex items-start gap-2">
+                                <AlertCircle size={15} className="text-red-400 shrink-0 mt-0.5" />
+                                <span>
+                                  Attention : vous êtes connecté sur le compte de <strong className="text-white">{user.name}</strong>, alors que le planning prévoit <strong className="text-white">{scheduledNotes[format(selectedDate, 'yyyy-MM-dd')]}</strong>.
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleLogout()}
+                                className="w-full py-1.5 px-3 bg-red-500/20 hover:bg-red-500/30 text-red-200 border border-red-500/40 rounded-lg font-bold transition-all flex items-center justify-center gap-1.5"
+                              >
+                                <LogOut size={13} />
+                                <span>Me déconnecter pour changer d'utilisateur</span>
+                              </button>
+                            </div>
+                          )}
                         </motion.div>
                       )}
+
+                      <div className="mt-3 pt-3 border-t border-zinc-800 flex items-center justify-between text-xs text-zinc-400">
+                        <span>
+                          Compte actif : <strong className="text-white">{user.name}</strong> ({user.code})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleLogout()}
+                          className="text-emerald-400 hover:text-emerald-300 font-semibold hover:underline flex items-center gap-1"
+                        >
+                          <LogOut size={12} />
+                          Changer de compte
+                        </button>
+                      </div>
                     </div>
 
                     {message && (
